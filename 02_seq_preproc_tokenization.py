@@ -23,6 +23,10 @@ Regenerate the train split for comparison with the Ray implementation:
 Write sequential outputs to a separate directory:
 
     python 02_seq_preproc_tokenization.py --all-splits --output-dir data_seq/decoder_corpus --overwrite
+
+Build all corpora from an alternate temporal split directory:
+
+    python 02_seq_preproc_tokenization.py --input data/TabFormer/temporal_split_v3 --all-splits --overwrite
 """
 
 from __future__ import annotations
@@ -67,22 +71,30 @@ def parse_args() -> argparse.Namespace:
         "--all-splits",
         action="store_true",
         help=(
-            "Build train/val/test using the repository default paths. This is "
-            "also the default when no split or explicit input is provided."
+            "Build train/val/test using the repository default paths, or the "
+            "--input directory when one is provided. This is also the default "
+            "when no split or explicit input is provided."
         ),
     )
     parser.add_argument(
         "--split",
         choices=SPLIT_NAMES,
         action="append",
-        help="Default split to build. Repeat to build multiple splits.",
+        help="Split to build. Repeat to build multiple splits.",
     )
-    parser.add_argument("--input", type=Path, help="Input parquet split.")
+    parser.add_argument(
+        "--input",
+        type=Path,
+        help=(
+            "Input parquet split file, or a directory containing "
+            "train/val/test parquet files when used with --all-splits or --split."
+        ),
+    )
     parser.add_argument("--output", type=Path, help="Output corpus text file.")
     parser.add_argument(
         "--output-dir",
         type=Path,
-        help="Directory for default split outputs. Defaults to data/decoder_corpus.",
+        help="Directory for split outputs. Defaults to data/decoder_corpus.",
     )
     parser.add_argument(
         "--merchant-hash-size",
@@ -124,8 +136,12 @@ def default_split_specs(
     project_root: Path,
     output_dir: Path | None,
     selected_splits: list[str] | None,
+    input_dir: Path | None = None,
 ) -> list[tuple[str, Path, Path]]:
-    temporal_split_dir = project_root / "data" / "TabFormer" / "temporal_split"
+    temporal_split_dir = input_dir or (
+        project_root / "data" / "TabFormer" / "temporal_split"
+    )
+    temporal_split_dir = resolve_path(temporal_split_dir, project_root)
     corpus_dir = output_dir or project_root / "data" / "decoder_corpus"
     corpus_dir = resolve_path(corpus_dir, project_root)
 
@@ -140,12 +156,77 @@ def default_split_specs(
     ]
 
 
+def resolve_split_specs(
+    args: argparse.Namespace,
+    project_root: Path,
+) -> list[tuple[str, Path, Path]]:
+    if args.all_splits and args.split:
+        raise SystemExit("--all-splits cannot be combined with --split")
+
+    if args.output and not args.input:
+        raise SystemExit(
+            "Pass --input with --output for an explicit single-split build."
+        )
+
+    if not args.input:
+        return default_split_specs(project_root, args.output_dir, args.split)
+
+    input_path = resolve_path(args.input, project_root)
+    wants_directory_splits = args.all_splits or bool(args.split)
+    input_is_file = input_path.exists() and input_path.is_file()
+    input_is_dir = input_path.exists() and input_path.is_dir()
+    input_looks_like_parquet = input_path.suffix.lower() == ".parquet"
+
+    if wants_directory_splits:
+        if input_is_file or input_looks_like_parquet:
+            raise SystemExit(
+                "--input must be a directory when combined with --all-splits "
+                "or --split."
+            )
+        if args.output:
+            raise SystemExit(
+                "--output cannot be combined with a directory split build. "
+                "Use --output-dir for split outputs."
+            )
+        selected_splits = None if args.all_splits else args.split
+        return default_split_specs(
+            project_root,
+            args.output_dir,
+            selected_splits,
+            input_dir=input_path,
+        )
+
+    if input_is_dir:
+        raise SystemExit("Directory --input requires --all-splits or --split.")
+
+    if args.output_dir:
+        raise SystemExit(
+            "--output-dir cannot be combined with an explicit single-split input. "
+            "Use --output instead."
+        )
+
+    if not args.output:
+        raise SystemExit(
+            "Pass both --input and --output for an explicit single-split build, "
+            "or combine directory --input with --all-splits or --split."
+        )
+
+    return [
+        (
+            input_path.stem,
+            input_path,
+            resolve_path(args.output, project_root),
+        )
+    ]
+
+
 def validate_split_specs(specs: list[tuple[str, Path, Path]]) -> None:
     missing = [input_path for _, input_path, _ in specs if not input_path.exists()]
     if missing:
         formatted = "\n".join(f"  {path}" for path in missing)
         raise SystemExit(
-            "Missing temporal split parquet file(s). Run notebook 01 first:\n"
+            "Missing input parquet file(s). Run notebook 01 first if you are "
+            "using the default temporal split:\n"
             f"{formatted}"
         )
 
@@ -412,28 +493,7 @@ def main() -> None:
     project_root = args.project_root.resolve()
     add_project_to_path(project_root)
 
-    if args.all_splits and args.split:
-        raise SystemExit("--all-splits cannot be combined with --split")
-
-    if args.input or args.output:
-        if args.all_splits or args.split or args.output_dir:
-            raise SystemExit(
-                "--input/--output cannot be combined with --all-splits, "
-                "--split, or --output-dir"
-            )
-        if not args.input or not args.output:
-            raise SystemExit(
-                "Pass both --input and --output for an explicit single-split build."
-            )
-        specs = [
-            (
-                args.input.stem,
-                resolve_path(args.input, project_root),
-                resolve_path(args.output, project_root),
-            )
-        ]
-    else:
-        specs = default_split_specs(project_root, args.output_dir, args.split)
+    specs = resolve_split_specs(args, project_root)
 
     validate_split_specs(specs)
 
